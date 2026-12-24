@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,7 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync"
+	"time"
 )
 
 type StripeEvent struct {
@@ -25,35 +26,54 @@ type StripeEvent struct {
 	} `json:"data"`
 }
 
-type Store struct {
-	Keys     map[string]bool   `json:"keys"`
-	Sessions map[string]string `json:"sessions"`
-}
-
 var (
-	mu    sync.Mutex
-	store = Store{
-		Keys:     map[string]bool{},
-		Sessions: map[string]string{},
-	}
+	upstashURL   = os.Getenv("UPSTASH_REDIS_REST_URL")
+	upstashToken = os.Getenv("UPSTASH_REDIS_REST_TOKEN")
 )
 
-func loadStore() {
-	data, err := os.ReadFile("data.json")
-	if err == nil {
-		json.Unmarshal(data, &store)
-		if store.Keys == nil {
-			store.Keys = map[string]bool{}
-		}
-		if store.Sessions == nil {
-			store.Sessions = map[string]string{}
-		}
+func redisCmd(args ...string) (string, error) {
+	if upstashURL == "" || upstashToken == "" {
+		return "", fmt.Errorf("upstash non configure")
 	}
+	body, _ := json.Marshal(args)
+	req, _ := http.NewRequest("POST", upstashURL, bytes.NewBuffer(body))
+	req.Header.Set("Authorization", "Bearer "+upstashToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var res struct {
+		Result string `json:"result"`
+	}
+	json.Unmarshal(data, &res)
+	return res.Result, nil
 }
 
-func saveStore() {
-	data, _ := json.MarshalIndent(store, "", "  ")
-	os.WriteFile("data.json", data, 0644)
+func saveKey(key, sessionID, email string) {
+	redisCmd("SET", "key:"+key, "1")
+	if sessionID != "" {
+		redisCmd("SET", "sess:"+sessionID, key)
+	}
+	redisCmd("SET", "email:"+key, email)
+}
+
+func isValidKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	v, err := redisCmd("GET", "key:"+key)
+	return err == nil && v == "1"
+}
+
+func getKeyBySession(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	v, _ := redisCmd("GET", "sess:"+sessionID)
+	return v
 }
 
 func generateKey() string {
@@ -92,8 +112,6 @@ func verifySignature(payload []byte, sigHeader, secret string) bool {
 }
 
 func main() {
-	loadStore()
-
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "4221"
@@ -110,14 +128,8 @@ func main() {
 			http.NotFound(w, r)
 			return
 		}
-		auth := r.Header.Get("Authorization")
-		token := strings.TrimPrefix(auth, "Bearer ")
-
-		mu.Lock()
-		valid := token != "" && store.Keys[token]
-		mu.Unlock()
-
-		if !valid {
+		token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !isValidKey(token) {
 			w.WriteHeader(http.StatusUnauthorized)
 			w.Write([]byte("401 Unauthorized\n"))
 			return
@@ -136,7 +148,6 @@ func main() {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-
 		if webhookSecret != "" {
 			sig := r.Header.Get("Stripe-Signature")
 			if !verifySignature(body, sig, webhookSecret) {
@@ -145,49 +156,39 @@ func main() {
 				return
 			}
 		}
-
 		var ev StripeEvent
 		if err := json.Unmarshal(body, &ev); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-
 		if ev.Type == "checkout.session.completed" {
 			key := generateKey()
-
-			mu.Lock()
-			store.Keys[key] = true
-			if ev.Data.Object.ID != "" {
-				store.Sessions[ev.Data.Object.ID] = key
-			}
-			saveStore()
-			mu.Unlock()
-
+			saveKey(key, ev.Data.Object.ID, ev.Data.Object.CustomerEmail)
 			fmt.Println("PAIEMENT RECU de:", ev.Data.Object.CustomerEmail)
 			fmt.Println("NOUVELLE CLE API:", key)
 		}
-
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 	})
 
 	http.HandleFunc("/merci", func(w http.ResponseWriter, r *http.Request) {
 		sessionID := r.URL.Query().Get("session_id")
-
-		mu.Lock()
-		key := store.Sessions[sessionID]
-		mu.Unlock()
-
+		var key string
+		for i := 0; i < 6; i++ {
+			key = getKeyBySession(sessionID)
+			if key != "" {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-
 		if key == "" {
 			w.WriteHeader(http.StatusNotFound)
 			w.Write([]byte("<h1>Cle introuvable</h1><p>Attendez 5 secondes et actualisez la page.</p>"))
 			return
 		}
-
 		w.WriteHeader(http.StatusOK)
-		fmt.Fprintf(w, "<h1>Merci pour votre paiement !</h1><p>Votre cle API est :</p><pre><b>%s</b></pre>", key)
+		fmt.Fprintf(w, "<h1>Merci pour votre paiement !</h1><p>Votre cle API est :</p><pre><b>%s</b></pre><p>Utilisez : <code>Authorization: Bearer %s</code></p>", key, key)
 	})
 
 	fmt.Println("Serveur lance sur le port", port)
