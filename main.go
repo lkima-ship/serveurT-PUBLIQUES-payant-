@@ -46,10 +46,16 @@ var (
 
 const (
 	paymentLink = "https://buy.stripe.com/dRm7sMg7D13C5wQ3AC7bW09"
-	publicURL   = "https://serveurt-publiques-payant-1.onrender.com"
 	keyTTL      = "2678400" // 31 jours
 	sessTTL     = "3600"    // 1 heure pour affichage /merci
 )
+
+var publicURL = func() string {
+	if u := strings.TrimRight(os.Getenv("BASE_URL"), "/"); u != "" {
+		return u
+	}
+	return "https://serveur-t-publiques-payant.onrender.com"
+}()
 
 // --- Redis ---
 
@@ -99,8 +105,6 @@ func hashKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// saveKey stocke le HASH de la clé (pour l'auth) + la clé en clair
-// uniquement avec un TTL court pour l'affichage sur /merci.
 func saveKey(plainKey, sessionID, email, eventID string) error {
 	h := hashKey(plainKey)
 	if _, err := redisCmd("SET", "key:"+h, "1", "EX", keyTTL); err != nil {
@@ -153,7 +157,6 @@ func verifySignature(payload []byte, sigHeader, secret string) bool {
 	if err != nil {
 		return false
 	}
-	// tolérance anti-replay : 5 minutes
 	if time.Since(time.Unix(ts, 0)) > 5*time.Minute {
 		return false
 	}
@@ -234,8 +237,6 @@ func corsHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 }
 
-// authMiddleware vérifie la clé, applique le quota, et passe le HASH
-// de la clé au handler (les handlers n'ont pas besoin de la clé en clair).
 func authMiddleware(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		corsHeaders(w)
@@ -267,7 +268,6 @@ func authMiddleware(next func(http.ResponseWriter, *http.Request, string)) http.
 			return
 		}
 
-		// Quota mensuel
 		usageStr, _ := redisCmd("GET", "usage:"+h)
 		usage, _ := strconv.Atoi(usageStr)
 		if usage >= quotaMonthly {
@@ -309,6 +309,227 @@ func verifyStripeSessionPaid(sessionID string) (bool, error) {
 	return s.PaymentStatus == "paid", nil
 }
 
+// --- Page d'accueil ---
+
+const landingTemplate = `<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>API Payante — Outils Développeur Instantanés</title>
+<style>
+  :root{
+    --bg:#070b14; --card:#0f172a; --border:#1e293b; --text:#e2e8f0;
+    --muted:#94a3b8; --accent:#6366f1; --accent2:#22d3ee; --success:#10b981;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.6}
+  .glow{position:fixed;inset:0;pointer-events:none;background:radial-gradient(600px circle at 20% 10%,rgba(99,102,241,.18),transparent 60%),radial-gradient(600px circle at 80% 30%,rgba(34,211,238,.12),transparent 60%);z-index:0}
+  .wrap{position:relative;z-index:1;max-width:1120px;margin:0 auto;padding:0 24px}
+  nav{display:flex;justify-content:space-between;align-items:center;padding:22px 0;border-bottom:1px solid var(--border)}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:1.1rem}
+  .dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,var(--accent),var(--accent2))}
+  .nav-links{display:flex;gap:22px;font-size:.92rem;color:var(--muted)}
+  .nav-links a{color:inherit;text-decoration:none}
+  .nav-links a:hover{color:#fff}
+  .hero{padding:72px 0 50px;text-align:center}
+  .badge{display:inline-flex;align-items:center;gap:8px;background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.35);color:#c7d2fe;padding:6px 14px;border-radius:999px;font-size:.82rem;margin-bottom:20px}
+  h1{font-size:clamp(2rem,5vw,3.2rem);line-height:1.15;letter-spacing:-.02em;margin-bottom:18px}
+  h1 span{background:linear-gradient(90deg,#818cf8,#22d3ee);-webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{max-width:650px;margin:0 auto 30px;color:var(--muted);font-size:1.05rem}
+  .cta-row{display:flex;justify-content:center;gap:14px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;justify-content:center;padding:14px 26px;border-radius:12px;font-weight:600;font-size:.98rem;border:none;cursor:pointer;text-decoration:none;transition:.2s}
+  .btn-primary{background:linear-gradient(135deg,var(--accent),#4f46e5);color:#fff;box-shadow:0 8px 30px rgba(99,102,241,.35)}
+  .btn-primary:hover{transform:translateY(-2px);filter:brightness(1.08)}
+  .btn-ghost{background:transparent;border:1px solid var(--border);color:var(--text)}
+  .btn-ghost:hover{border-color:#475569;background:rgba(255,255,255,.03)}
+  .codebox{max-width:760px;margin:42px auto 0;background:#0b1120;border:1px solid var(--border);border-radius:14px;overflow:hidden;text-align:left}
+  .codehead{display:flex;gap:6px;padding:12px 16px;border-bottom:1px solid var(--border);background:#0d1526}
+  .cd{width:10px;height:10px;border-radius:50%;background:#334155}
+  pre{padding:18px 20px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.85rem;color:#cbd5e1;overflow-x:auto}
+  .steps{padding:44px 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:16px}
+  .step{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px}
+  .step-num{width:28px;height:28px;border-radius:8px;background:rgba(99,102,241,.18);color:#a5b4fc;display:flex;align-items:center;justify-content:center;font-weight:700;margin-bottom:10px}
+  .step h3{font-size:.98rem;margin-bottom:6px}
+  .step p{font-size:.88rem;color:var(--muted)}
+  .features{padding:30px 0 50px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:18px}
+  .feat{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:22px}
+  .feat h3{font-size:1rem;margin-bottom:8px}
+  .feat p{font-size:.9rem;color:var(--muted)}
+  .pricing{padding:20px 0 64px}
+  .pricing-head{text-align:center;margin-bottom:30px}
+  .pricing-head h2{font-size:2rem;margin-bottom:8px}
+  .pricing-head p{color:var(--muted)}
+  .price-card{max-width:500px;margin:0 auto;background:linear-gradient(180deg,#111b33,#0b1222);border:1px solid #334155;border-radius:20px;padding:34px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+  .price-tag{font-size:2.8rem;font-weight:800;letter-spacing:-.03em}
+  .price-tag small{font-size:1rem;font-weight:500;color:var(--muted)}
+  .price-list{list-style:none;margin:22px 0}
+  .price-list li{display:flex;gap:10px;align-items:center;padding:7px 0;color:#cbd5e1;font-size:.94rem}
+  .check{color:var(--success);font-weight:700}
+  .pay-btn{width:100%;padding:15px;font-size:1rem;border-radius:12px;border:none;cursor:pointer;font-weight:700;background:linear-gradient(135deg,#6366f1,#06b6d4);color:#fff;display:block;text-align:center;text-decoration:none}
+  .secure{text-align:center;font-size:.8rem;color:var(--muted);margin-top:12px}
+  .docs{padding:20px 0 60px}
+  .docs h2{text-align:center;margin-bottom:8px}
+  .docs-sub{text-align:center;color:var(--muted);margin-bottom:26px}
+  .endpoint{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:16px 18px;margin-bottom:10px}
+  .endpoint code{color:#22d3ee;font-weight:700}
+  .endpoint p{color:var(--muted);font-size:.9rem;margin-top:4px}
+  .faq{padding:20px 0 70px;max-width:760px;margin:0 auto}
+  .faq h2{text-align:center;margin-bottom:22px}
+  details{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:15px 18px;margin-bottom:10px}
+  summary{cursor:pointer;font-weight:600}
+  details p{margin-top:8px;color:var(--muted);font-size:.92rem}
+  footer{border-top:1px solid var(--border);padding:24px 0;text-align:center;color:var(--muted);font-size:.85rem}
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<div class="wrap">
+  <nav>
+    <div class="brand"><span class="dot"></span> API Toolkit Payante</div>
+    <div class="nav-links">
+      <a href="#fonctionnement">Fonctionnement</a>
+      <a href="#pricing">Tarif</a>
+      <a href="#docs">Documentation</a>
+      <a href="#faq">FAQ</a>
+    </div>
+  </nav>
+
+  <section class="hero">
+    <div class="badge">⚡ Clé API sk_... générée automatiquement après paiement</div>
+    <h1>Des outils développeur puissants<br><span>via une API simple et rapide</span></h1>
+    <p class="sub">Générateur de mots de passe, hachage SHA-256, analyse de texte, météo, citations, géolocalisation IP et compteur de quota intégré. Paiement sécurisé Stripe et clé affichée immédiatement.</p>
+    <div class="cta-row">
+      <a href="{{PAYMENT_LINK}}" target="_blank" rel="noopener" class="btn btn-primary">Payer 10 € / mois et obtenir ma clé</a>
+      <a href="#docs" class="btn btn-ghost">Voir la documentation</a>
+    </div>
+
+    <div class="codebox">
+      <div class="codehead"><span class="cd"></span><span class="cd"></span><span class="cd"></span></div>
+      <pre>curl -H "Authorization: Bearer sk_VOTRE_CLE" \
+     {{PUBLIC_URL}}/api
+
+# Réponse :
+{"status":"ok","message":"Bienvenue sur l'API payante !","usage":"1","quota":5000}</pre>
+    </div>
+  </section>
+
+  <section class="steps" id="fonctionnement">
+    <div class="step">
+      <div class="step-num">1</div>
+      <h3>Paiement sécurisé Stripe</h3>
+      <p>Cliquez sur le bouton de paiement. Vous êtes redirigé vers Stripe Checkout (10 € / mois).</p>
+    </div>
+    <div class="step">
+      <div class="step-num">2</div>
+      <h3>Génération automatique</h3>
+      <p>Dès la confirmation Stripe, votre clé API unique au format <code>sk_...</code> est créée et stockée de façon sécurisée.</p>
+    </div>
+    <div class="step">
+      <div class="step-num">3</div>
+      <h3>Utilisation immédiate</h3>
+      <p>Votre clé s’affiche sur la page <code>/merci</code>. Copiez-la et utilisez-la dans l’en-tête <code>Authorization: Bearer sk_...</code>.</p>
+    </div>
+  </section>
+
+  <section class="pricing" id="pricing">
+    <div class="pricing-head">
+      <h2>Un tarif simple et transparent</h2>
+      <p>5 000 appels par mois inclus. Sans engagement caché.</p>
+    </div>
+    <div class="price-card">
+      <div style="font-size:.85rem;color:#818cf8;font-weight:700;letter-spacing:.08em;text-transform:uppercase;margin-bottom:8px">Offre API Pro</div>
+      <div class="price-tag">10 € <small>/ mois</small></div>
+      <ul class="price-list">
+        <li><span class="check">✓</span> 5 000 requêtes API par mois</li>
+        <li><span class="check">✓</span> Clé API <code>sk_...</code> générée instantanément</li>
+        <li><span class="check">✓</span> Accès à tous les endpoints <code>/api/*</code></li>
+        <li><span class="check">✓</span> Paiement sécurisé par Stripe</li>
+        <li><span class="check">✓</span> Suivi du quota via en-têtes <code>X-Usage</code> / <code>X-Quota</code></li>
+      </ul>
+      <a href="{{PAYMENT_LINK}}" target="_blank" rel="noopener" class="pay-btn">Payer maintenant sur Stripe</a>
+      <div class="secure">🔒 Paiement chiffré et sécurisé via Stripe</div>
+    </div>
+  </section>
+
+  <section class="features">
+    <div class="feat"><h3>🔐 Mots de passe robustes</h3><p>Générez des mots de passe aléatoires cryptographiquement sûrs (6 à 64 caractères).</p></div>
+    <div class="feat"><h3>🧮 Hachage SHA-256</h3><p>Hachez instantanément n’importe quel texte en SHA-256.</p></div>
+    <div class="feat"><h3>📊 Analyse de texte</h3><p>Nombre de mots, caractères et temps de lecture estimé.</p></div>
+    <div class="feat"><h3>🌦️ Météo & citations</h3><p>Météo en direct par ville et citation aléatoire à chaque appel.</p></div>
+  </section>
+
+  <section class="docs" id="docs">
+    <h2>Documentation de l’API</h2>
+    <p class="docs-sub">Toutes les routes nécessitent l’en-tête <code>Authorization: Bearer sk_VOTRE_CLE</code>.</p>
+    <div class="endpoint"><code>GET /api</code><p>Statut du service, compteur d’utilisation et quota mensuel.</p></div>
+    <div class="endpoint"><code>GET /api/password?length=16</code><p>Génère un mot de passe sécurisé (entre 6 et 64 caractères).</p></div>
+    <div class="endpoint"><code>GET /api/hash?text=hello</code><p>Retourne le hash SHA-256 du texte fourni.</p></div>
+    <div class="endpoint"><code>GET /api/analyze?text=bonjour</code><p>Analyse le nombre de mots, caractères et temps de lecture.</p></div>
+    <div class="endpoint"><code>GET /api/ip</code><p>Retourne votre adresse IP, user-agent et méthode HTTP.</p></div>
+    <div class="endpoint"><code>GET /api/weather?city=Paris</code><p>Retourne la météo actuelle de la ville demandée.</p></div>
+    <div class="endpoint"><code>GET /api/quote</code><p>Retourne une citation aléatoire.</p></div>
+  </section>
+
+  <section class="faq" id="faq">
+    <h2>Questions fréquentes</h2>
+    <details><summary>Quand vais-je recevoir ma clé API ?</summary><p>Immédiatement après le paiement. Stripe vous redirige vers la page <code>/merci</code> qui affiche votre clé <code>sk_...</code>. Notez-la bien, elle n’est affichée qu’une seule fois.</p></details>
+    <details><summary>Que se passe-t-il si je dépasse le quota ?</summary><p>Au-delà de 5 000 appels mensuels, l’API répond avec le code HTTP 429.</p></details>
+    <details><summary>Comment appeler l’API ?</summary><p>Ajoutez l’en-tête <code>Authorization: Bearer sk_VOTRE_CLE</code> ou le paramètre <code>?key=sk_VOTRE_CLE</code> à vos requêtes.</p></details>
+  </section>
+</div>
+<footer>© 2026 API Toolkit Payante — Propulsé par Go, Stripe & Upstash Redis</footer>
+</body>
+</html>`
+
+const merciTemplate = `<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Merci — Votre clé API</title>
+<style>
+  body{margin:0;font-family:Inter,system-ui,sans-serif;background:#070b14;color:#e2e8f0;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+  .card{max-width:680px;width:100%;background:#0f172a;border:1px solid #1e293b;border-radius:18px;padding:34px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+  h1{margin:0 0 10px;font-size:1.8rem}
+  p{color:#94a3b8;font-size:.95rem}
+  pre{text-align:left;background:#070d1b;border:1px solid #334155;border-radius:12px;padding:16px;color:#facc15;font-size:1rem;word-break:break-all;overflow-x:auto;margin:16px 0}
+  code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#facc15}
+  .btn{display:inline-block;padding:12px 20px;border-radius:10px;border:none;cursor:pointer;font-weight:700;background:linear-gradient(135deg,#6366f1,#06b6d4);color:#fff;text-decoration:none}
+  .btn-copy{width:100%;background:#1e293b;color:#e2e8f0}
+  .btn-copy:hover{background:#334155}
+  .warn{font-size:.85rem;color:#fbbf24;margin-top:10px}
+  .example{text-align:left;background:#070d1b;border:1px solid #1e293b;border-radius:12px;padding:14px;font-size:.82rem;overflow-x:auto;color:#cbd5e1}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>✅ Merci pour votre paiement !</h1>
+  <p>Votre abonnement est confirmé.</p>
+  <div class="warn">⚠️ Notez bien cette clé : elle ne sera plus affichée après expiration de cette page.</div>
+  <p style="margin-top:16px;font-weight:600;color:#e2e8f0">Votre clé API :</p>
+  <pre id="apiKey">{{API_KEY}}</pre>
+  <button class="btn btn-copy" id="copyBtn" type="button">Copier la clé</button>
+  <p style="margin-top:18px;text-align:left;font-weight:600;color:#e2e8f0">Exemple d’appel :</p>
+  <div class="example">curl -H "Authorization: Bearer {{API_KEY}}" {{PUBLIC_URL}}/api</div>
+  <p style="margin-top:24px"><a class="btn" href="/">Retour à l’accueil</a></p>
+</div>
+<script>
+const btn = document.getElementById('copyBtn');
+const keyEl = document.getElementById('apiKey');
+btn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(keyEl.textContent.trim());
+    btn.textContent = '✅ Clé copiée !';
+    setTimeout(() => btn.textContent = 'Copier la clé', 2000);
+  } catch(e) {
+    btn.textContent = 'Sélectionnez et copiez manuellement';
+  }
+});
+</script>
+</body>
+</html>`
+
 // --- main ---
 
 func main() {
@@ -341,40 +562,9 @@ func main() {
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, `<!DOCTYPE html>
-<html lang="fr"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>API Payante - Outils Développeur</title>
-<style>
-body{font-family:system-ui,Arial,sans-serif;background:#0f172a;color:#f8fafc;margin:0;padding:40px 20px;line-height:1.6}
-.container{max-width:820px;margin:auto}
-h1{color:#38bdf8;margin-bottom:8px}
-.card{background:#1e293b;padding:24px;border-radius:12px;margin:20px 0}
-a.btn{display:inline-block;background:#6366f1;color:white;padding:12px 22px;border-radius:8px;text-decoration:none;font-weight:bold}
-code{background:#0f172a;padding:2px 6px;border-radius:4px;color:#facc15}
-pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
-</style></head><body><div class="container">
-<h1>🚀 API Toolkit Payante</h1>
-<p>Accédez à des outils développeur en temps réel via une API simple.</p>
-<div class="card">
-<h2>💳 Abonnement : 10 € / mois</h2>
-<p>Après paiement, votre clé API <code>sk_...</code> s'affiche automatiquement.</p>
-<a class="btn" href="%s" target="_blank">Payer et obtenir ma clé API</a>
-</div>
-<div class="card">
-<h2>📚 Documentation</h2>
-<p>Envoyez votre clé dans l'en-tête : <code>Authorization: Bearer sk_...</code></p>
-<ul>
-<li><code>GET /api</code> — Statut + compteur d'utilisation</li>
-<li><code>GET /api/password?length=16</code></li>
-<li><code>GET /api/hash?text=hello</code></li>
-<li><code>GET /api/analyze?text=...&gt;</code></li>
-<li><code>GET /api/ip</code></li>
-<li><code>GET /api/weather?city=Paris</code></li>
-<li><code>GET /api/quote</code></li>
-</ul>
-<pre>curl -H "Authorization: Bearer sk_VOTRE_CLE" %s/api</pre>
-</div></div></body></html>`, paymentLink, publicURL)
+		page := strings.ReplaceAll(landingTemplate, "{{PAYMENT_LINK}}", paymentLink)
+		page = strings.ReplaceAll(page, "{{PUBLIC_URL}}", publicURL)
+		w.Write([]byte(page))
 	})
 
 	// /api
@@ -452,7 +642,6 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 		if city == "" {
 			city = "Paris"
 		}
-		// Échappement URL (pas html) pour éviter l'injection de chemin
 		escapedCity := url.PathEscape(city)
 		resp, err := httpClient.Get("https://wttr.in/" + escapedCity + "?format=3")
 		if err != nil {
@@ -495,7 +684,7 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 			http.Error(w, "server misconfigured", http.StatusInternalServerError)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // 1 MB max
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 		if err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
@@ -510,7 +699,6 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 			http.Error(w, "bad json", http.StatusBadRequest)
 			return
 		}
-		// Idempotence
 		if ev.ID != "" {
 			if seen, _ := redisCmd("GET", "evt:"+ev.ID); seen == "1" {
 				log.Printf("webhook: événement %s déjà traité", ev.ID)
@@ -523,7 +711,7 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 			key := generateKey()
 			if err := saveKey(key, ev.Data.Object.ID, ev.Data.Object.CustomerEmail, ev.ID); err != nil {
 				log.Printf("webhook: saveKey error: %v", err)
-				http.Error(w, "storage error", http.StatusInternalServerError) // Stripe retry
+				http.Error(w, "storage error", http.StatusInternalServerError)
 				return
 			}
 			log.Printf("webhook: paiement reçu de %s (clé sk_...%s)",
@@ -535,11 +723,9 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 
 	// Page /merci
 	mux.HandleFunc("/merci", func(w http.ResponseWriter, r *http.Request) {
-		// Anti-leak referer
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
-		// Rate limit : 30 req/min par IP
 		if !rateLimit(clientIP(r), 30, time.Minute) {
 			http.Error(w, "trop de requêtes, réessayez", http.StatusTooManyRequests)
 			return
@@ -551,7 +737,6 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 			return
 		}
 
-		// 1) Vérifier que le paiement est réellement "paid" via l'API Stripe
 		paid, err := verifyStripeSessionPaid(sessionID)
 		if err != nil {
 			log.Printf("merci: verify stripe: %v", err)
@@ -563,7 +748,6 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 			return
 		}
 
-		// 2) Récupérer la clé (stockée avec TTL court)
 		var key string
 		for i := 0; i < 4; i++ {
 			key, _ = redisCmd("GET", "sess:"+sessionID)
@@ -578,23 +762,11 @@ pre{background:#0f172a;padding:14px;border-radius:8px;overflow:auto}
 				http.StatusNotFound)
 			return
 		}
-		// 3) Supprimer la clé en clair après affichage (one-shot)
 		_, _ = redisCmd("DEL", "sess:"+sessionID)
 
-		fmt.Fprintf(w, `<!DOCTYPE html>
-<html lang="fr"><head><meta charset="utf-8"><title>Merci !</title>
-<style>body{font-family:system-ui,Arial,sans-serif;background:#0f172a;color:#f8fafc;padding:40px 20px}
-.container{max-width:700px;margin:auto}
-pre{background:#1e293b;padding:16px;border-radius:8px;color:#facc15;font-size:1.1em}
-code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#facc15}</style></head><body>
-<div class="container">
-<h1>✅ Merci pour votre paiement !</h1>
-<p><strong>⚠️ Notez bien cette clé, elle ne sera plus affichée.</strong></p>
-<p>Votre clé API :</p>
-<pre>%s</pre>
-<p>Utilisation : <code>Authorization: Bearer %s</code></p>
-<p>Exemple : <code>curl -H "Authorization: Bearer %s" %s/api</code></p>
-</div></body></html>`, key, key, key, publicURL)
+		page := strings.ReplaceAll(merciTemplate, "{{API_KEY}}", key)
+		page = strings.ReplaceAll(page, "{{PUBLIC_URL}}", publicURL)
+		w.Write([]byte(page))
 	})
 
 	server := &http.Server{
@@ -606,7 +778,7 @@ code{background:#1e293b;padding:2px 6px;border-radius:4px;color:#facc15}</style>
 		IdleTimeout:       60 * time.Second,
 	}
 
-	log.Printf("Serveur lancé sur le port %s", port)
+	log.Printf("Serveur lancé sur le port %s (publicURL=%s)", port, publicURL)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatalf("Erreur serveur: %v", err)
 	}
